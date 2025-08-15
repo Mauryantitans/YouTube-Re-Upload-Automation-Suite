@@ -1,104 +1,148 @@
-from flask import Flask, render_template, request, jsonify
-import json
 import os
-import time
-import threading
-import yt_dlp
+import json
+import pickle
+import subprocess
+import glob
+import pytz
 from datetime import datetime
+from flask import Flask, render_template, request, jsonify, url_for
 from googleapiclient.discovery import build
+from googleapiclient.http import MediaFileUpload
+from google_auth_oauthlib.flow import InstalledAppFlow
+
+# Load configuration
+CONFIG_FILE = "config.json"
+
+def load_config():
+    with open(CONFIG_FILE, "r") as f:
+        return json.load(f)
+
+config = load_config()
+CLIENT_SECRET_FILE = config["CLIENT_SECRET_FILE"]
+TOKENS_DIR = config["TOKENS_DIR"]
+DOWNLOAD_FOLDER = config["DOWNLOAD_FOLDER"]
+USER_TIMEZONE = config.get("TIMEZONE", "UTC")
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+
+# Ensure tokens directory exists
+os.makedirs(TOKENS_DIR, exist_ok=True)
+os.makedirs(DOWNLOAD_FOLDER, exist_ok=True)
 
 app = Flask(__name__)
 
-DATA_FILE = "channel_data.json"
+def list_channels():
+    return [f.split(".pickle")[0] for f in os.listdir(TOKENS_DIR) if f.endswith(".pickle")]
 
-# Load channel data
-def load_channel_data():
-    if os.path.exists(DATA_FILE):
-        with open(DATA_FILE, "r") as file:
-            return json.load(file)
-    return {}
+def authenticate_youtube(channel_name):
+    token_path = os.path.join(TOKENS_DIR, f"{channel_name}.pickle")
+    if os.path.exists(token_path):
+        with open(token_path, "rb") as token_file:
+            credentials = pickle.load(token_file)
+    else:
+        flow = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET_FILE, SCOPES)
+        credentials = flow.run_local_server(port=8080)
+        with open(token_path, "wb") as token_file:
+            pickle.dump(credentials, token_file)
+    return build("youtube", "v3", credentials=credentials)
 
-# Save channel data
-def save_channel_data(data):
-    with open(DATA_FILE, "w") as file:
-        json.dump(data, file, indent=4)
+def download_video(youtube_url):
+    video_id = youtube_url.split("v=")[-1]
+    command = [
+        "yt-dlp", "--write-info-json", "--write-thumbnail", "--merge-output-format", "mp4",
+        "-o", os.path.join(DOWNLOAD_FOLDER, "%(id)s.%(ext)s"), youtube_url
+    ]
 
-# Extract uploaded videos from a channel
-def get_uploaded_videos(channel_url, start_date):
-    ydl_opts = {
-        "quiet": True,
-        "extract_flat": True,
-        "force_generic_extractor": True,
+    try:
+        subprocess.run(command, check=True)
+    except subprocess.CalledProcessError:
+        return None, None, None
+
+    metadata_file = os.path.join(DOWNLOAD_FOLDER, f"{video_id}.info.json")
+    if not os.path.exists(metadata_file):
+        return None, None, None
+
+    with open(metadata_file, "r", encoding="utf-8") as f:
+        metadata = json.load(f)
+
+    video_files = glob.glob(os.path.join(DOWNLOAD_FOLDER, f"{video_id}.*"))
+    video_file = next((f for f in video_files if f.endswith(('.mp4', '.mkv', '.webm'))), None)
+    thumbnail_file = next((f for f in video_files if f.endswith(('.jpg', '.png', '.webp'))), None)
+
+    return video_file, metadata, thumbnail_file
+
+def upload_video(channel_name, video_file, metadata, thumbnail_file, schedule_time_str):
+    youtube = authenticate_youtube(channel_name)
+
+    schedule_time = None
+    if schedule_time_str:
+        local_time = datetime.fromisoformat(schedule_time_str)
+        local_tz = pytz.timezone(USER_TIMEZONE)
+        localized_time = local_tz.localize(local_time)
+        schedule_time = localized_time.astimezone(pytz.utc)
+
+    body = {
+        "snippet": {
+            "title": metadata.get("title", "Untitled Video"),
+            "description": metadata.get("description", "") + "\n\n⚠ Fair use disclaimer.",
+            "tags": metadata.get("tags", []),
+            "categoryId": str(metadata.get("category", 22)),
+        },
+        "status": {"privacyStatus": "private" if schedule_time else "public"}
     }
 
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(channel_url, download=False)
-        if "entries" in info:
-            videos = [
-                vid["url"] for vid in info["entries"]
-                if "url" in vid and "upload_date" in vid and vid["upload_date"] >= start_date.replace("-", "")
-            ]
-            return videos
-    return []
+    if schedule_time:
+        body["status"]["publishAt"] = schedule_time.isoformat()
 
-# Upload video function (Replace this with your existing upload logic)
-def upload_video(video_url):
-    print(f"Uploading: {video_url}")
-    time.sleep(5)  # Simulating upload delay
-    return True  # Return success
+    try:
+        request = youtube.videos().insert(
+            part="snippet,status",
+            body=body,
+            media_body=MediaFileUpload(video_file, chunksize=-1, resumable=True)
+        )
 
-# Background thread for continuous checking
-def video_checker():
-    while True:
-        channel_data = load_channel_data()
-        if not channel_data.get("input_channel") or not channel_data.get("start_date"):
-            time.sleep(60)
-            continue
+        response = request.execute()
+        video_id = response["id"]
 
-        input_channel = channel_data["input_channel"]
-        start_date = channel_data["start_date"]
-        uploaded_videos = set(channel_data.get("uploaded_videos", []))
+        if thumbnail_file:
+            youtube.thumbnails().set(videoId=video_id, media_body=MediaFileUpload(thumbnail_file)).execute()
 
-        new_videos = set(get_uploaded_videos(input_channel, start_date))
-        missing_videos = new_videos - uploaded_videos
-
-        if missing_videos:
-            print(f"Found {len(missing_videos)} new videos!")
-            for video in missing_videos:
-                if upload_video(video):
-                    uploaded_videos.add(video)
-
-        channel_data["uploaded_videos"] = list(uploaded_videos)
-        channel_data["last_checked"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        save_channel_data(channel_data)
-
-        time.sleep(300)  # Check every 5 minutes
-
-# Start background thread
-threading.Thread(target=video_checker, daemon=True).start()
+        return {"success": True, "videoId": video_id}
+    except Exception as e:
+        return {"success": False, "error": str(e)}
 
 @app.route("/")
 def index():
-    channel_data = load_channel_data()
-    return render_template("index.html", channels=["My Channel 1", "My Channel 2"], channel_data=channel_data)
+    return render_template("index.html")
 
-@app.route("/set_channel", methods=["POST"])
-def set_channel():
+@app.route("/api/channels")
+def get_channels():
+    return jsonify(list_channels())
+
+@app.route("/api/upload", methods=["POST"])
+def handle_upload():
     data = request.json
-    channel_data = {
-        "input_channel": data.get("input_channel", "Not set"),
-        "upload_channel": data.get("upload_channel", "Not set"),
-        "start_date": data.get("start_date", "Not set"),
-        "last_checked": "Not checked yet",
-        "uploaded_videos": []
-    }
-    save_channel_data(channel_data)
-    return jsonify({"message": "Settings saved!"})
+    channel_name = data.get("channel")
+    youtube_url = data.get("url")
+    schedule_time_str = data.get("scheduleTime")
 
-@app.route("/get_uploaded_videos")
-def get_uploaded_videos_route():
-    channel_data = load_channel_data()
-    return jsonify({"videos": channel_data.get("uploaded_videos", [])})
+    if not youtube_url:
+        return jsonify({"success": False, "error": "Please enter a YouTube video URL."}), 400
+
+    video_file, metadata, thumbnail_file = download_video(youtube_url)
+
+    if not video_file or not metadata:
+        return jsonify({"success": False, "error": "Failed to download video."}), 500
+
+    result = upload_video(channel_name, video_file, metadata, thumbnail_file, schedule_time_str)
+
+    # Clean up downloaded files
+    os.remove(video_file)
+    os.remove(os.path.join(DOWNLOAD_FOLDER, f"{metadata['id']}.info.json"))
+    if thumbnail_file:
+        os.remove(thumbnail_file)
+
+    return jsonify(result)
+
 
 if __name__ == "__main__":
     app.run(debug=True)

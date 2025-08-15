@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>YouTube Uploader</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <div id="app">
+        <h1>YouTube Uploader</h1>
+
+        <label for="channel-select">Select YouTube Channel:</label>
+        <select id="channel-select"></select>
+
+        <label for="video-url">Enter YouTube Video URL:</label>
+        <input type="text" id="video-url" placeholder="https://www.youtube.com/watch?v=...">
+        <button id="paste-button">Paste</button>
+
+        <div>
+            <input type="checkbox" id="schedule-checkbox">
+            <label for="schedule-checkbox">Schedule Upload</label>
+        </div>
+        <input type="datetime-local" id="datetime-picker" disabled>
+
+        <button id="start-button">Start Process</button>
+
+        <div id="log"></div>
+    </div>
+    <script src="{{ url_for('static', filename='script.js') }}"></script>
+</body>
+</html>
