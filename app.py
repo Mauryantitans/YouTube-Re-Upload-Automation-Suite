@@ -118,6 +118,19 @@ def index():
 def get_channels():
     return jsonify(list_channels())
 
+@app.route("/api/add_channel", methods=["POST"])
+def add_channel():
+    data = request.json
+    channel_name = data.get("channel_name")
+    if not channel_name:
+        return jsonify({"success": False, "error": "Channel name is required."}), 400
+
+    try:
+        authenticate_youtube(channel_name)
+        return jsonify({"success": True})
+    except Exception as e:
+        return jsonify({"success": False, "error": str(e)}), 500
+
 @app.route("/api/upload", methods=["POST"])
 def handle_upload():
     data = request.json
